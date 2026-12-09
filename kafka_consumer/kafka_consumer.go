@@ -79,19 +79,20 @@ type KafkaConsumer interface {
 var _ KafkaConsumer = &consumer{}
 
 type consumer struct {
-	ctx           context.Context
-	cancel        context.CancelFunc
-	wg            sync.WaitGroup
-	consumerGroup sarama.ConsumerGroup
-	topics        []TopicDescr
-	config        *sarama.Config
-	brokers       []string
-	groupID       string
-	mtx           sync.Mutex
-	ready         chan struct{} // Signals when consumer group is ready
-	maxMessageAge time.Duration
-	consumerStats kafkaConsumerStats
-	topicStats    map[string]*kafkaTopicStats
+	ctx              context.Context
+	cancel           context.CancelFunc
+	wg               sync.WaitGroup
+	consumerGroup    sarama.ConsumerGroup
+	topics           []TopicDescr
+	config           *sarama.Config
+	brokers          []string
+	groupID          string
+	mtx              sync.Mutex
+	ready            chan struct{} // Signals when consumer group is ready
+	maxMessageAge    time.Duration
+	reliableDelivery bool
+	consumerStats    kafkaConsumerStats
+	topicStats       map[string]*kafkaTopicStats
 }
 
 func (c *consumer) GetTopics() []TopicDescr {
@@ -154,7 +155,8 @@ const (
 )
 
 type kafkaConsumerOptions struct {
-	maxMessageAge time.Duration
+	maxMessageAge    time.Duration
+	reliableDelivery bool
 }
 
 type KafkaConsumerOption func(*kafkaConsumerOptions) error
@@ -183,8 +185,17 @@ func WithMaxMessageAge(age time.Duration) KafkaConsumerOption {
 	}
 }
 
+func WithReliableDelivery(reliable bool) KafkaConsumerOption {
+	return func(opts *kafkaConsumerOptions) error {
+		opts.reliableDelivery = reliable
+		return nil
+	}
+}
+
 func applyKafkaConsumerOptions(opts ...KafkaConsumerOption) (kafkaConsumerOptions, error) {
-	options := kafkaConsumerOptions{}
+	options := kafkaConsumerOptions{
+		reliableDelivery: false,
+	}
 	for _, option := range opts {
 		if option == nil {
 			return kafkaConsumerOptions{}, fmt.Errorf("kafka consumer option is nil")
@@ -259,14 +270,15 @@ func NewKafkaConsumerWithOpts(ctx context.Context, name string, groupID string, 
 	consumerCtx, cancel := context.WithCancel(ctx)
 
 	c := &consumer{
-		ctx:           consumerCtx,
-		cancel:        cancel,
-		consumerGroup: consumerGroup,
-		brokers:       cfg.Brokers,
-		groupID:       groupID,
-		config:        config,
-		maxMessageAge: options.maxMessageAge,
-		topicStats:    make(map[string]*kafkaTopicStats),
+		ctx:              consumerCtx,
+		cancel:           cancel,
+		consumerGroup:    consumerGroup,
+		brokers:          cfg.Brokers,
+		groupID:          groupID,
+		config:           config,
+		maxMessageAge:    options.maxMessageAge,
+		reliableDelivery: options.reliableDelivery,
+		topicStats:       make(map[string]*kafkaTopicStats),
 		consumerStats: kafkaConsumerStats{
 			kafkaMessagesReceivedTotal:  atomic.Int64{},
 			kafkaMessageAgeMaxSeconds:   atomic.Int64{},
@@ -337,6 +349,43 @@ type AckResult struct {
 	Err error
 }
 
+type ConsumerMessageStatus uint8
+
+const (
+	ConsumerMessageStatusCompleted ConsumerMessageStatus = iota
+	ConsumerMessageStatusProcessing
+	ConsumerMessageStatusFailed
+)
+
+type queueItem struct {
+	msg    *sarama.ConsumerMessage
+	status ConsumerMessageStatus
+}
+
+type messagesQueue struct {
+	items       []queueItem
+	enqueueSlot int
+	dequeueSlot int
+	usedSlots   int
+	queueIndex  map[int64]int
+}
+
+func markCompletedMsg(queue *messagesQueue, idx int, session sarama.ConsumerGroupSession) {
+	queue.items[idx].status = ConsumerMessageStatusCompleted
+	var lastCompleted *sarama.ConsumerMessage
+	for queue.usedSlots > 0 && queue.items[queue.dequeueSlot].status == ConsumerMessageStatusCompleted {
+		lastCompleted = queue.items[queue.dequeueSlot].msg
+		delete(queue.queueIndex, lastCompleted.Offset)
+		queue.items[queue.dequeueSlot] = queueItem{}
+		queue.dequeueSlot = (queue.dequeueSlot + 1) % len(queue.items)
+		queue.usedSlots--
+	}
+
+	if lastCompleted != nil {
+		session.MarkMessage(lastCompleted, "")
+	}
+}
+
 // ConsumeClaim must start a consumer loop of ConsumerGroupClaim's Messages().
 // This replaces the old topicReader + workerBatched pattern with consumer group support
 func (h *consumerGroupHandler) ConsumeClaim(session sarama.ConsumerGroupSession, claim sarama.ConsumerGroupClaim) error {
@@ -362,7 +411,15 @@ func (h *consumerGroupHandler) ConsumeClaim(session sarama.ConsumerGroupSession,
 	workerWg := &sync.WaitGroup{}
 	for i := 0; i < workersPerTopic; i++ {
 		workerWg.Add(1)
-		go h.consumer.workerBatched(i, topicCfg, workCh, workerWg)
+		go h.consumer.workerBatched(i, topicCfg, workCh, workerWg, session)
+	}
+
+	queue := &messagesQueue{
+		items:       make([]queueItem, workChannelBuffer),
+		enqueueSlot: 0,
+		dequeueSlot: 0,
+		usedSlots:   0,
+		queueIndex:  make(map[int64]int),
 	}
 
 	// Defer cleanup
@@ -377,24 +434,60 @@ func (h *consumerGroupHandler) ConsumeClaim(session sarama.ConsumerGroupSession,
 	// Main message consumption loop
 	// NOTE: Do not move the code below to a goroutine. The ConsumeClaim method
 	// should return when the session ends to allow rebalancing
+	claimMessages := claim.Messages()
 	for {
+		if queue.usedSlots == workChannelBuffer {
+			// Queue is full, need to wait or handle overflow
+			// Need disable <-claim.Messages() channel temporarily to prevent reading more messages
+			claimMessages = nil
+		} else {
+			claimMessages = claim.Messages()
+		}
 		select {
+
 		case ack := <-ackResult:
 			if ack.Err != nil {
-				glog.Errorf("Worker failed to process message: %v", ack.Err)
-				session.MarkMessage(ack.Msg, ack.Err.Error())
+				// Message processing failed
 				h.consumer.consumerStats.kafkaMessagesFailedTotal.Add(1)
 				if _, ok := h.consumer.topicStats[topic]; ok {
 					h.consumer.topicStats[topic].kafkaMessagesFailedTotal.Add(1)
 				}
+				glog.Errorf("Worker failed to process message for topic %s partition %d offset %d: %v", topic, ack.Msg.Partition, ack.Msg.Offset, ack.Err)
+				if h.consumer.reliableDelivery {
+					if idx, ok := queue.queueIndex[ack.Msg.Offset]; ok {
+						queue.items[idx].status = ConsumerMessageStatusFailed
+					} else {
+						glog.Errorf("Acknowledged message not found in queue: offset=%d", ack.Msg.Offset)
+					}
+					continue
+				}
+				if !h.consumer.reliableDelivery {
+					session.MarkMessage(ack.Msg, ack.Err.Error())
+				}
 			} else {
-				session.MarkMessage(ack.Msg, "")
+				// Message processing succeeded
 				h.consumer.consumerStats.kafkaMessagesProcessedTotal.Add(1)
 				if _, ok := h.consumer.topicStats[topic]; ok {
 					h.consumer.topicStats[topic].kafkaMessagesProcessedTotal.Add(1)
 				}
+				if glog.V(6) {
+					glog.Infof("Worker successfully processed message for topic %s partition %d offset %d", topic, ack.Msg.Partition, ack.Msg.Offset)
+				}
+				if h.consumer.reliableDelivery {
+					// Remove message from the queue and update the index
+					if idx, ok := queue.queueIndex[ack.Msg.Offset]; ok {
+						markCompletedMsg(queue, idx, session)
+					} else {
+						glog.Errorf("Acknowledged message not found in queue: offset=%d", ack.Msg.Offset)
+					}
+					if queue.usedSlots < workChannelBuffer {
+						claimMessages = claim.Messages()
+					}
+					continue
+				}
+				session.MarkMessage(ack.Msg, "")
 			}
-		case msg, ok := <-claim.Messages():
+		case msg, ok := <-claimMessages:
 			if !ok {
 				return nil
 			}
@@ -416,6 +509,20 @@ func (h *consumerGroupHandler) ConsumeClaim(session sarama.ConsumerGroupSession,
 				if _, ok := h.consumer.topicStats[topic]; ok {
 					h.consumer.topicStats[topic].kafkaMessagesExpiredTotal.Add(1)
 				}
+				if h.consumer.reliableDelivery {
+					// Add message to the queue and update the index
+					queue.items[queue.enqueueSlot] = queueItem{msg: msg, status: ConsumerMessageStatusCompleted}
+					queue.queueIndex[msg.Offset] = queue.enqueueSlot
+					slot := queue.enqueueSlot
+					queue.enqueueSlot = (queue.enqueueSlot + 1) % workChannelBuffer
+					queue.usedSlots++
+					// Mark the message as completed immediately since it has expired
+					markCompletedMsg(queue, slot, session)
+					if queue.usedSlots < workChannelBuffer {
+						claimMessages = claim.Messages()
+					}
+					continue
+				}
 				session.MarkMessage(msg, "expired")
 				continue
 			}
@@ -423,8 +530,23 @@ func (h *consumerGroupHandler) ConsumeClaim(session sarama.ConsumerGroupSession,
 				glog.Infof("Received message from topic %s: partition=%d offset=%d size=%d",
 					topic, msg.Partition, msg.Offset, len(msg.Value))
 			}
+
 			// Send message to worker pool
 			m := Message{Msg: msg, AckCh: make(chan error, 1)}
+			if h.consumer.reliableDelivery {
+				// Add message to the queue and update the index
+				queue.items[queue.enqueueSlot] = queueItem{msg: m.Msg, status: ConsumerMessageStatusProcessing}
+				queue.queueIndex[m.Msg.Offset] = queue.enqueueSlot
+				queue.enqueueSlot = (queue.enqueueSlot + 1) % workChannelBuffer
+				queue.usedSlots++
+			}
+			if queue.usedSlots == workChannelBuffer {
+				// Queue is full, need to wait or handle overflow
+				// Need disable <-claim.Messages() channel temporarily to prevent reading more messages
+				claimMessages = nil
+			} else {
+				claimMessages = claim.Messages()
+			}
 			select {
 			case workCh <- m:
 				// Message sent to worker
@@ -566,15 +688,15 @@ func (c *consumer) Stop() {
 
 // workerBatched accumulates messages into batches for bulk writes
 // Flushes when batch is full or timeout expires (ensures low latency)
-func (c *consumer) workerBatched(id int, topicCfg TopicDescr, workCh <-chan Message, wg *sync.WaitGroup) {
+func (c *consumer) workerBatched(id int, topicCfg TopicDescr, workCh <-chan Message, wg *sync.WaitGroup, session sarama.ConsumerGroupSession) {
 	defer wg.Done()
 
 	batch := make([]Message, 0, batchSize)
 	ticker := time.NewTicker(batchTimeout)
 	defer ticker.Stop()
 
-	flush := func() {
-		if len(batch) == 0 {
+	flush := func(session sarama.ConsumerGroupSession) {
+		if len(batch) == 0 || session.Context().Err() != nil {
 			return
 		}
 
@@ -592,15 +714,19 @@ func (c *consumer) workerBatched(id int, topicCfg TopicDescr, workCh <-chan Mess
 			batch = batch[:0] // Reset batch
 		case <-c.ctx.Done():
 			return
+		case <-session.Context().Done():
+			return
 		}
 	}
 
 	for {
 		select {
+		case <-session.Context().Done():
+			return
 		case msg, ok := <-workCh:
 			if !ok {
 				// Work channel closed, flush remaining and exit
-				flush()
+				flush(session)
 				return
 			}
 
@@ -610,15 +736,15 @@ func (c *consumer) workerBatched(id int, topicCfg TopicDescr, workCh <-chan Mess
 			}
 			// Flush when batch reaches target size
 			if len(batch) >= batchSize {
-				flush()
+				flush(session)
 			}
 
 		case <-ticker.C:
 			// Flush partial batch on timeout (ensures low latency even during slow flow)
-			flush()
+			flush(session)
 
 		case <-c.ctx.Done():
-			flush()
+			flush(session)
 			return
 		}
 	}

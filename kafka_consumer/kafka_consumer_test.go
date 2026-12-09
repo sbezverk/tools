@@ -2,10 +2,12 @@ package kafka_consumer
 
 import (
 	"context"
+	"errors"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/IBM/sarama"
@@ -17,8 +19,18 @@ func TestApplyKafkaConsumerOptions(t *testing.T) {
 		if err != nil {
 			t.Fatalf("applyKafkaConsumerOptions() error = %v", err)
 		}
+		if opts.reliableDelivery {
+			t.Fatal("reliable delivery enabled by default")
+		}
 		if opts.maxMessageAge != 0 {
 			t.Fatalf("maxMessageAge = %s, want disabled", opts.maxMessageAge)
+		}
+	})
+
+	t.Run("reliable delivery", func(t *testing.T) {
+		opts, err := applyKafkaConsumerOptions(WithReliableDelivery(true))
+		if err != nil || !opts.reliableDelivery {
+			t.Fatalf("reliable delivery = %t, error = %v, want enabled without error", opts.reliableDelivery, err)
 		}
 	})
 
@@ -214,6 +226,232 @@ func TestConsumeClaimProcessesNonExpiredMessages(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestConsumeClaimReliableAcknowledgments(t *testing.T) {
+	tests := []struct {
+		name      string
+		headError error
+	}{
+		{name: "out-of-order completion drains through expired input"},
+		{name: "failed head blocks later completions", headError: errors.New("publish failed")},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				ctx, cancel := context.WithCancel(context.Background())
+				defer cancel()
+				batchCh := make(chan []Message, 3)
+				consumer := &consumer{
+					ctx:              ctx,
+					reliableDelivery: true,
+					maxMessageAge:    time.Minute,
+					topics:           []TopicDescr{{Name: "routes", BatchChannel: batchCh}},
+					topicStats:       map[string]*kafkaTopicStats{"routes": {}},
+				}
+				handler := &consumerGroupHandler{consumer: consumer}
+				session := newFakeConsumerGroupSession(ctx)
+				messages := make(chan *sarama.ConsumerMessage, 3)
+				first := &sarama.ConsumerMessage{Topic: "routes", Partition: 2, Offset: 100}
+				second := &sarama.ConsumerMessage{Topic: "routes", Partition: 2, Offset: 102}
+				expired := &sarama.ConsumerMessage{Topic: "routes", Partition: 2, Offset: 105, Timestamp: time.Now().Add(-time.Hour)}
+				messages <- first
+				messages <- second
+				messages <- expired
+
+				claim := &fakeConsumerGroupClaim{topic: "routes", partition: 2, messages: messages}
+				done := make(chan error, 1)
+				go func() { done <- handler.ConsumeClaim(session, claim) }()
+
+				var delivered []Message
+				for len(delivered) < 2 {
+					select {
+					case batch := <-batchCh:
+						delivered = append(delivered, batch...)
+					case <-time.After(time.Second):
+						t.Fatal("timed out waiting for the two fresh inputs")
+					}
+				}
+				if len(delivered) != 2 || delivered[0].Msg != first || delivered[1].Msg != second {
+					t.Fatalf("batches = %+v, want fresh inputs in partition order", delivered)
+				}
+
+				delivered[1].AckCh <- nil
+				synctest.Wait()
+				if marks := session.markedMessages(); len(marks) != 0 {
+					t.Fatalf("marked offsets while head was pending: %+v", marks)
+				}
+				if got := consumer.GetConsumerStats().KafkaMessagesExpiredTotal; got != 1 {
+					t.Fatalf("expired messages = %d, want 1", got)
+				}
+				if len(batchCh) != 0 {
+					t.Fatal("expired input reached the batch channel")
+				}
+
+				delivered[0].AckCh <- tt.headError
+				synctest.Wait()
+
+				wantProcessed, wantFailed := int64(2), int64(0)
+				marks := session.markedMessages()
+				if tt.headError == nil {
+					if len(marks) != 1 || marks[0].message != expired {
+						t.Fatalf("marks = %+v, want a single mark for expired input %d", marks, expired.Offset)
+					}
+				} else {
+					wantProcessed, wantFailed = 1, 1
+					if len(marks) != 0 {
+						t.Fatalf("marked offsets past failed head: %+v", marks)
+					}
+				}
+				stats := consumer.GetConsumerStats()
+				topic := consumer.topicStats["routes"]
+				if stats.KafkaMessagesProcessedTotal != wantProcessed || stats.KafkaMessagesFailedTotal != wantFailed {
+					t.Fatalf("consumer processed/failed = %d/%d, want %d/%d",
+						stats.KafkaMessagesProcessedTotal, stats.KafkaMessagesFailedTotal, wantProcessed, wantFailed)
+				}
+				if processed, failed := topic.kafkaMessagesProcessedTotal.Load(), topic.kafkaMessagesFailedTotal.Load(); processed != wantProcessed || failed != wantFailed {
+					t.Fatalf("topic processed/failed = %d/%d, want %d/%d", processed, failed, wantProcessed, wantFailed)
+				}
+
+				cancel()
+				if err := <-done; err != nil {
+					t.Fatalf("ConsumeClaim() error = %v", err)
+				}
+			})
+		})
+	}
+}
+
+func TestConsumeClaimReliableExpiredWraparound(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	batchCh := make(chan []Message, 1)
+	handler := &consumerGroupHandler{consumer: &consumer{
+		ctx:              ctx,
+		reliableDelivery: true,
+		maxMessageAge:    time.Minute,
+		topics:           []TopicDescr{{Name: "routes", BatchChannel: batchCh}},
+	}}
+	messages := make(chan *sarama.ConsumerMessage, workChannelBuffer+1)
+	expiredAt := time.Now().Add(-time.Hour)
+	for offset := 0; offset <= workChannelBuffer; offset++ {
+		messages <- &sarama.ConsumerMessage{Topic: "routes", Partition: 2, Offset: int64(offset), Timestamp: expiredAt}
+	}
+	close(messages)
+
+	session := newFakeConsumerGroupSession(ctx)
+	claim := &fakeConsumerGroupClaim{topic: "routes", partition: 2, messages: messages}
+	if err := handler.ConsumeClaim(session, claim); err != nil {
+		t.Fatalf("ConsumeClaim() error = %v", err)
+	}
+	marks := session.markedMessages()
+	if len(marks) != workChannelBuffer+1 || marks[len(marks)-1].message.Offset != workChannelBuffer {
+		t.Fatalf("got %d marks, want %d through offset %d", len(marks), workChannelBuffer+1, workChannelBuffer)
+	}
+	if len(batchCh) != 0 {
+		t.Fatal("expired inputs reached the batch channel")
+	}
+}
+
+func TestConsumeClaimReliablePausesWhenWindowIsFull(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		batchCh := make(chan []Message, workChannelBuffer/batchSize+2)
+		consumer := &consumer{
+			ctx:              ctx,
+			reliableDelivery: true,
+			topics:           []TopicDescr{{Name: "routes", BatchChannel: batchCh}},
+		}
+		handler := &consumerGroupHandler{consumer: consumer}
+		messages := make(chan *sarama.ConsumerMessage, workChannelBuffer+1)
+		for offset := 0; offset <= workChannelBuffer; offset++ {
+			messages <- &sarama.ConsumerMessage{Topic: "routes", Partition: 2, Offset: int64(offset)}
+		}
+		session := newFakeConsumerGroupSession(ctx)
+		claim := &fakeConsumerGroupClaim{topic: "routes", partition: 2, messages: messages}
+		done := make(chan error, 1)
+		go func() { done <- handler.ConsumeClaim(session, claim) }()
+
+		synctest.Wait()
+		if got := consumer.GetConsumerStats().KafkaMessagesReceivedTotal; got != workChannelBuffer {
+			t.Fatalf("inputs accepted without completions = %d, want %d", got, workChannelBuffer)
+		}
+		select {
+		case batch := <-batchCh:
+			batch[0].AckCh <- nil
+		case <-time.After(time.Second):
+			t.Fatal("timed out waiting for the head input")
+		}
+		synctest.Wait()
+		if got := consumer.GetConsumerStats().KafkaMessagesReceivedTotal; got != workChannelBuffer+1 {
+			t.Fatalf("inputs accepted after releasing a slot = %d, want %d", got, workChannelBuffer+1)
+		}
+
+		cancel()
+		if err := <-done; err != nil {
+			t.Fatalf("ConsumeClaim() error = %v", err)
+		}
+	})
+}
+
+func TestWorkerBatchedSessionCancellation(t *testing.T) {
+	t.Run("already canceled with queued work", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		consumer := &consumer{ctx: context.Background(), reliableDelivery: true}
+		session := newFakeConsumerGroupSession(ctx)
+		for i := 0; i < 64; i++ {
+			batchCh := make(chan []Message, 1)
+			workCh := make(chan Message, 1)
+			workCh <- Message{}
+			close(workCh)
+			var wg sync.WaitGroup
+			wg.Add(1)
+			consumer.workerBatched(0, TopicDescr{BatchChannel: batchCh}, workCh, &wg, session)
+			if len(batchCh) != 0 {
+				t.Fatal("worker flushed a batch after the session was canceled")
+			}
+		}
+	})
+
+	t.Run("cancellation during blocked send", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			consumer := &consumer{ctx: context.Background(), reliableDelivery: true}
+			session := newFakeConsumerGroupSession(ctx)
+			batchCh := make(chan []Message)
+			workCh := make(chan Message, 1)
+			workCh <- Message{}
+			close(workCh)
+			var wg sync.WaitGroup
+			wg.Add(1)
+			done := make(chan struct{})
+			go func() {
+				consumer.workerBatched(0, TopicDescr{BatchChannel: batchCh}, workCh, &wg, session)
+				close(done)
+			}()
+
+			synctest.Wait()
+			select {
+			case <-done:
+				t.Fatal("worker exited before cancellation")
+			default:
+			}
+
+			cancel()
+			synctest.Wait()
+			select {
+			case <-done:
+			default:
+				t.Error("worker remained blocked after cancellation")
+				<-batchCh // Release the worker if the cancellation path regresses.
+				<-done
+			}
+		})
+	})
 }
 
 type markedMessage struct {
