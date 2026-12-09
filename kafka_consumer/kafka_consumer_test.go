@@ -161,9 +161,11 @@ func TestConsumeClaimProcessesNonExpiredMessages(t *testing.T) {
 	tests := []struct {
 		name      string
 		timestamp time.Time
+		ackError  error
 	}{
 		{name: "fresh timestamp", timestamp: time.Now()},
 		{name: "zero timestamp"},
+		{name: "failed acknowledgment", timestamp: time.Now(), ackError: errors.New("processing failed")},
 	}
 
 	for _, tt := range tests {
@@ -207,12 +209,16 @@ func TestConsumeClaimProcessesNonExpiredMessages(t *testing.T) {
 			if len(batch) != 1 || batch[0].Msg != msg {
 				t.Fatalf("batch = %+v, want message offset %d", batch, msg.Offset)
 			}
-			batch[0].AckCh <- nil
+			batch[0].AckCh <- tt.ackError
 
 			waitForMarkedMessages(t, session, 1)
 			marked := session.markedMessages()
-			if marked[0].message != msg || marked[0].metadata != "" {
-				t.Fatalf("marked message = %+v, want processed offset %d", marked[0], msg.Offset)
+			wantMetadata := ""
+			if tt.ackError != nil {
+				wantMetadata = tt.ackError.Error()
+			}
+			if marked[0].message != msg || marked[0].metadata != wantMetadata {
+				t.Fatalf("marked message = %+v, want offset %d with metadata %q", marked[0], msg.Offset, wantMetadata)
 			}
 
 			cancelSession()
@@ -226,6 +232,62 @@ func TestConsumeClaimProcessesNonExpiredMessages(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestConsumeClaimReliableIsolatesPartitions(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+
+		const topic = "routes"
+		batches := make(chan []Message, 2)
+		consumer := &consumer{
+			ctx: ctx, reliableDelivery: true,
+			topics: []TopicDescr{{Name: topic, BatchChannel: batches}},
+		}
+		handler := &consumerGroupHandler{consumer: consumer}
+		session := newFakeConsumerGroupSession(ctx)
+		done := make(chan error, 2)
+		for partition := range int32(2) {
+			messages := make(chan *sarama.ConsumerMessage, 1)
+			messages <- &sarama.ConsumerMessage{Topic: topic, Partition: partition, Offset: 17}
+			claim := &fakeConsumerGroupClaim{topic: topic, partition: partition, messages: messages}
+			go func() { done <- handler.ConsumeClaim(session, claim) }()
+		}
+
+		var deliveries [2]Message
+		for range deliveries {
+			select {
+			case batch := <-batches:
+				if len(batch) != 1 {
+					t.Fatalf("expected one message per partition, got %v", batch)
+				}
+				deliveries[batch[0].Msg.Partition] = batch[0]
+			case <-time.After(time.Second):
+				t.Fatal("timed out waiting for both partition deliveries")
+			}
+		}
+		if deliveries[0].Msg == nil || deliveries[1].Msg == nil {
+			t.Fatal("expected one delivery from each partition")
+		}
+
+		deliveries[0].AckCh <- errors.New("failed on partition 0")
+		synctest.Wait()
+		deliveries[1].AckCh <- nil
+		synctest.Wait()
+
+		marks := session.markedMessages()
+		if len(marks) != 1 || marks[0].message != deliveries[1].Msg {
+			t.Fatalf("marks = %+v, want only partition 1 at offset 17", marks)
+		}
+
+		cancel()
+		for range deliveries {
+			if err := <-done; err != nil {
+				t.Errorf("ConsumeClaim() error = %v", err)
+			}
+		}
+	})
 }
 
 func TestConsumeClaimReliableAcknowledgments(t *testing.T) {

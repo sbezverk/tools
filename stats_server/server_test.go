@@ -170,6 +170,54 @@ func TestNewFailsWhenAddressAlreadyInUse(t *testing.T) {
 	}
 }
 
+func TestStartServesBoundListener(t *testing.T) {
+	s := newTestServer(t, time.Now())
+	errCh := make(chan error, 1)
+	go func() {
+		errCh <- s.Start()
+	}()
+
+	client := &http.Client{
+		Timeout:   100 * time.Millisecond,
+		Transport: &http.Transport{Proxy: nil},
+	}
+	deadline := time.Now().Add(time.Second)
+	url := "http://" + s.Addr() + "/healthz"
+	for {
+		resp, err := client.Get(url)
+		if err == nil {
+			resp.Body.Close()
+			if resp.StatusCode == http.StatusOK {
+				break
+			}
+			t.Fatalf("healthz status = %d, want %d", resp.StatusCode, http.StatusOK)
+		}
+		select {
+		case startErr := <-errCh:
+			t.Fatalf("Start() returned before healthz was ready: %v", startErr)
+		default:
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("healthz did not become ready: %v", err)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	if err := s.Shutdown(ctx); err != nil {
+		t.Fatalf("Shutdown() error=%v", err)
+	}
+	select {
+	case err := <-errCh:
+		if err != nil {
+			t.Fatalf("Start() error after Shutdown()=%v", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("Start() did not return after Shutdown()")
+	}
+}
+
 func TestAtomicTimeGuard(t *testing.T) {
 	var value atomic.Value
 	if got := AtomicTimeGuard(&value); !got.IsZero() {

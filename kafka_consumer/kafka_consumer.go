@@ -414,12 +414,15 @@ func (h *consumerGroupHandler) ConsumeClaim(session sarama.ConsumerGroupSession,
 		go h.consumer.workerBatched(i, topicCfg, workCh, workerWg, session)
 	}
 
-	queue := &messagesQueue{
-		items:       make([]queueItem, workChannelBuffer),
-		enqueueSlot: 0,
-		dequeueSlot: 0,
-		usedSlots:   0,
-		queueIndex:  make(map[int64]int),
+	var queue *messagesQueue
+	if h.consumer.reliableDelivery {
+		queue = &messagesQueue{
+			items:       make([]queueItem, workChannelBuffer),
+			enqueueSlot: 0,
+			dequeueSlot: 0,
+			usedSlots:   0,
+			queueIndex:  make(map[int64]int),
+		}
 	}
 
 	// Defer cleanup
@@ -436,15 +439,17 @@ func (h *consumerGroupHandler) ConsumeClaim(session sarama.ConsumerGroupSession,
 	// should return when the session ends to allow rebalancing
 	claimMessages := claim.Messages()
 	for {
-		if queue.usedSlots == workChannelBuffer {
-			// Queue is full, need to wait or handle overflow
-			// Need disable <-claim.Messages() channel temporarily to prevent reading more messages
-			claimMessages = nil
-		} else {
-			claimMessages = claim.Messages()
+		if h.consumer.reliableDelivery && queue != nil {
+			if queue.usedSlots == workChannelBuffer {
+				// Queue is full, need to wait or handle overflow
+				// Need disable <-claim.Messages() channel temporarily to prevent reading more messages
+				claimMessages = nil
+			} else {
+				claimMessages = claim.Messages()
+			}
 		}
-		select {
 
+		select {
 		case ack := <-ackResult:
 			if ack.Err != nil {
 				// Message processing failed
@@ -540,13 +545,16 @@ func (h *consumerGroupHandler) ConsumeClaim(session sarama.ConsumerGroupSession,
 				queue.enqueueSlot = (queue.enqueueSlot + 1) % workChannelBuffer
 				queue.usedSlots++
 			}
-			if queue.usedSlots == workChannelBuffer {
-				// Queue is full, need to wait or handle overflow
-				// Need disable <-claim.Messages() channel temporarily to prevent reading more messages
-				claimMessages = nil
-			} else {
-				claimMessages = claim.Messages()
+			if h.consumer.reliableDelivery && queue != nil {
+				if queue.usedSlots == workChannelBuffer {
+					// Queue is full, need to wait or handle overflow
+					// Need disable <-claim.Messages() channel temporarily to prevent reading more messages
+					claimMessages = nil
+				} else {
+					claimMessages = claim.Messages()
+				}
 			}
+
 			select {
 			case workCh <- m:
 				// Message sent to worker
