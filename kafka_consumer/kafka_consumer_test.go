@@ -2,6 +2,7 @@ package kafka_consumer
 
 import (
 	"context"
+	"crypto/tls"
 	"errors"
 	"strings"
 	"sync"
@@ -24,6 +25,9 @@ func TestApplyKafkaConsumerOptions(t *testing.T) {
 		}
 		if opts.maxMessageAge != 0 {
 			t.Fatalf("maxMessageAge = %s, want disabled", opts.maxMessageAge)
+		}
+		if opts.tlsConfig != nil {
+			t.Fatalf("tlsConfig = %v, want nil when TLS is not configured", opts.tlsConfig)
 		}
 	})
 
@@ -52,6 +56,40 @@ func TestApplyKafkaConsumerOptions(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("TLS config is cloned", func(t *testing.T) {
+		original := &tls.Config{
+			ServerName: "kafka.example.test",
+			MinVersion: tls.VersionTLS12,
+		}
+
+		opts, err := applyKafkaConsumerOptions(WithTLSConfig(original))
+		if err != nil {
+			t.Fatalf("applyKafkaConsumerOptions() error = %v", err)
+		}
+		if opts.tlsConfig == nil {
+			t.Fatal("tlsConfig is nil, want cloned config")
+		}
+		if opts.tlsConfig == original {
+			t.Fatal("tlsConfig points to caller config, want clone")
+		}
+		if opts.tlsConfig.ServerName != original.ServerName || opts.tlsConfig.MinVersion != original.MinVersion {
+			t.Fatalf("cloned tlsConfig = %+v, want ServerName %q and MinVersion %#x", opts.tlsConfig, original.ServerName, original.MinVersion)
+		}
+
+		original.ServerName = "changed.example.test"
+		original.MinVersion = tls.VersionTLS13
+		if opts.tlsConfig.ServerName != "kafka.example.test" || opts.tlsConfig.MinVersion != tls.VersionTLS12 {
+			t.Fatalf("stored tlsConfig changed after caller mutation: %+v", opts.tlsConfig)
+		}
+	})
+
+	t.Run("reject nil TLS config", func(t *testing.T) {
+		_, err := applyKafkaConsumerOptions(WithTLSConfig(nil))
+		if err == nil || !strings.Contains(err.Error(), "TLS config cannot be nil") {
+			t.Fatalf("applyKafkaConsumerOptions() error = %v, want clear nil TLS config error", err)
+		}
+	})
 
 	t.Run("nil option", func(t *testing.T) {
 		_, err := applyKafkaConsumerOptions(nil)

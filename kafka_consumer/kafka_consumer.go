@@ -2,6 +2,7 @@ package kafka_consumer
 
 import (
 	"context"
+	"crypto/tls"
 	"fmt"
 	"math/rand"
 	"strconv"
@@ -157,6 +158,7 @@ const (
 type kafkaConsumerOptions struct {
 	maxMessageAge    time.Duration
 	reliableDelivery bool
+	tlsConfig        *tls.Config
 }
 
 type KafkaConsumerOption func(*kafkaConsumerOptions) error
@@ -192,9 +194,20 @@ func WithReliableDelivery(reliable bool) KafkaConsumerOption {
 	}
 }
 
+func WithTLSConfig(tlsConfig *tls.Config) KafkaConsumerOption {
+	return func(opts *kafkaConsumerOptions) error {
+		if tlsConfig == nil {
+			return fmt.Errorf("TLS config cannot be nil")
+		}
+		opts.tlsConfig = tlsConfig.Clone()
+		return nil
+	}
+}
+
 func applyKafkaConsumerOptions(opts ...KafkaConsumerOption) (kafkaConsumerOptions, error) {
 	options := kafkaConsumerOptions{
 		reliableDelivery: false,
+		tlsConfig:        nil,
 	}
 	for _, option := range opts {
 		if option == nil {
@@ -245,6 +258,10 @@ func NewKafkaConsumerWithOpts(ctx context.Context, name string, groupID string, 
 	config.Consumer.Offsets.Initial = sarama.OffsetOldest // Start from beginning for new consumers
 	config.Consumer.Offsets.AutoCommit.Enable = true      // Auto-commit offsets
 	config.Consumer.Offsets.AutoCommit.Interval = 1 * time.Second
+	if options.tlsConfig != nil {
+		config.Net.TLS.Enable = true
+		config.Net.TLS.Config = options.tlsConfig.Clone()
+	}
 
 	// Retry loop with exponential backoff: keeps the application alive while the Kafka
 	// broker is temporarily unavailable (e.g. rolling restart, startup ordering in Kubernetes).
