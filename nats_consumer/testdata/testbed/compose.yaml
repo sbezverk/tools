@@ -1,0 +1,15 @@
+services:
+  nats:
+    image: nats:2.15.4-alpine
+    command: ["--jetstream", "--store_dir=/data", "--http_port=8222"]
+    ports:
+      # NATS client/API port: available to host processes and other services.
+      - "4222:4222"
+      # HTTP monitoring endpoints (for example /healthz and /jsz).
+      - "8222:8222"
+    volumes:
+      - nats-data:/data
+    restart: unless-stopped
+
+volumes:
+  nats-data:

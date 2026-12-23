@@ -4,6 +4,12 @@ bazel_dep(name = "rules_go", version = "0.59.0", repo_name = "io_bazel_rules_go"
 bazel_dep(name = "gazelle", version = "0.47.0")
 bazel_dep(name = "platforms", version = "1.0.0")
 
+# nats.go v1.56.0 requires Go 1.26 or newer. Pin Bazel's Go SDK so Gazelle's
+# module resolution and rules_go compilation use a compatible toolchain.
+go_sdk = use_extension("@io_bazel_rules_go//go:extensions.bzl", "go_sdk")
+go_sdk.download(name = "go_sdk", version = "1.26.0")
+use_repo(go_sdk, "go_sdk")
+
 go_deps = use_extension("@gazelle//:extensions.bzl", "go_deps")
 go_deps.from_file(go_mod = "//:go.mod")
 use_repo(
@@ -11,6 +17,7 @@ use_repo(
     "com_github_go_test_deep",
     "com_github_golang_glog",
     "com_github_ibm_sarama",
+    "com_github_nats_io_nats_go",
     "org_golang_google_grpc",
     "org_golang_google_protobuf",
     "org_golang_x_exp",

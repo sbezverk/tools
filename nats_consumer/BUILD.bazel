@@ -1,0 +1,22 @@
+load("@io_bazel_rules_go//go:def.bzl", "go_library", "go_test")
+
+package(default_visibility = ["//visibility:public"])
+
+go_library(
+    name = "nats_consumer",
+    srcs = ["nats_consumer.go", "options.go","validation.go","stats.go"],
+    importpath = "github.com/sbezverk/tools/nats_consumer",
+    deps = [
+        "@com_github_golang_glog//:go_default_library",
+        "@com_github_nats_io_nats_go//:go_default_library",
+        "@com_github_nats_io_nats_go//jetstream:go_default_library",
+        "//stats_server:stats_server",
+    ]
+)
+
+go_test(
+    name = "nats_consumer_test",
+    srcs = ["nats_consumer_test.go"],
+    embed = [":nats_consumer"],
+    deps = ["@com_github_nats_io_nats_go//jetstream:go_default_library"],
+)
