@@ -1,0 +1,13 @@
+load("@io_bazel_rules_go//go:def.bzl", "go_binary")
+
+package(default_visibility = ["//visibility:public"])
+
+go_binary(
+    name = "nats_consumer",
+    srcs = ["main.go"],
+    importpath = "github.com/sbezverk/tools/nats_consumer/cmd/nats_consumer",
+    deps = [
+        "//nats_consumer:nats_consumer",
+        "@com_github_golang_glog//:go_default_library",
+    ],
+)

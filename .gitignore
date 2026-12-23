@@ -4,5 +4,10 @@ bin
 bazel-*
 *.lock
 testdata/
+!nats_consumer/testdata/
+!nats_consumer/testdata/*.sh
+!nats_consumer/testdata/README.md
 .DS_Store
 .gocache
+DESIGN*
+
