@@ -286,7 +286,7 @@ func TestNewNATSConsumerWithOptsNilConfig(t *testing.T) {
 }
 
 // fakeConsumer implements only the jetstream.Consumer methods used by
-// connectToConsumer.
+// connectToConsumers.
 type fakeConsumer struct {
 	jetstream.Consumer
 	info    *jetstream.ConsumerInfo
@@ -297,40 +297,6 @@ func (f *fakeConsumer) CachedInfo() *jetstream.ConsumerInfo { return f.info }
 
 func (f *fakeConsumer) Info(context.Context) (*jetstream.ConsumerInfo, error) {
 	return f.info, f.infoErr
-}
-
-// fakeJetStream implements only the jetstream.JetStream methods used by
-// connectToConsumer and records the configs it is asked to apply.
-type fakeJetStream struct {
-	jetstream.JetStream
-	existing  *fakeConsumer
-	lookupErr error
-	writeErr  error
-	created   []jetstream.ConsumerConfig
-	updated   []jetstream.ConsumerConfig
-}
-
-func (f *fakeJetStream) Consumer(context.Context, string, string) (jetstream.Consumer, error) {
-	if f.lookupErr != nil {
-		return nil, f.lookupErr
-	}
-	return f.existing, nil
-}
-
-func (f *fakeJetStream) CreateConsumer(_ context.Context, stream string, cfg jetstream.ConsumerConfig) (jetstream.Consumer, error) {
-	if f.writeErr != nil {
-		return nil, f.writeErr
-	}
-	f.created = append(f.created, cfg)
-	return &fakeConsumer{info: &jetstream.ConsumerInfo{Stream: stream, Name: cfg.Durable, Config: cfg}}, nil
-}
-
-func (f *fakeJetStream) UpdateConsumer(_ context.Context, stream string, cfg jetstream.ConsumerConfig) (jetstream.Consumer, error) {
-	if f.writeErr != nil {
-		return nil, f.writeErr
-	}
-	f.updated = append(f.updated, cfg)
-	return &fakeConsumer{info: &jetstream.ConsumerInfo{Stream: stream, Name: cfg.Durable, Config: cfg}}, nil
 }
 
 func newTestConsumer(topics ...string) *consumer {
@@ -346,156 +312,6 @@ func newTestConsumer(topics ...string) *consumer {
 		c.topics = append(c.topics, TopicDescr{Name: topic})
 	}
 	return c
-}
-
-func existingConsumer(cfg jetstream.ConsumerConfig) *fakeConsumer {
-	return &fakeConsumer{info: &jetstream.ConsumerInfo{Stream: "stream", Name: cfg.Durable, Config: cfg}}
-}
-
-func TestConnectToConsumerCreatesMissingConsumer(t *testing.T) {
-	tests := []struct {
-		name         string
-		topics       []string
-		wantSubject  string
-		wantSubjects []string
-	}{
-		{name: "single topic", topics: []string{"a.b"}, wantSubject: "a.b"},
-		{name: "multiple topics are sorted", topics: []string{"c.d", "a.b"}, wantSubjects: []string{"a.b", "c.d"}},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			js := &fakeJetStream{lookupErr: jetstream.ErrConsumerNotFound}
-			c := newTestConsumer(tt.topics...)
-			got, err := c.connectToConsumer(js)
-			if err != nil || got == nil {
-				t.Fatalf("connectToConsumer() = (%v, %v), want a consumer", got, err)
-			}
-			if len(js.created) != 1 || len(js.updated) != 0 {
-				t.Fatalf("created/updated = %d/%d, want 1/0", len(js.created), len(js.updated))
-			}
-			cfg := js.created[0]
-			if cfg.Durable != "dur" || cfg.AckPolicy != jetstream.AckExplicitPolicy ||
-				cfg.DeliverPolicy != jetstream.DeliverAllPolicy || cfg.AckWait != 10*time.Second ||
-				cfg.MaxAckPending != 512 || cfg.MaxDeliver != 5 {
-				t.Errorf("unexpected consumer config: %+v", cfg)
-			}
-			if cfg.FilterSubject != tt.wantSubject || !reflect.DeepEqual(cfg.FilterSubjects, tt.wantSubjects) {
-				t.Errorf("filters = %q/%q, want %q/%q", cfg.FilterSubject, cfg.FilterSubjects, tt.wantSubject, tt.wantSubjects)
-			}
-		})
-	}
-}
-
-func TestConnectToConsumerExistingUpToDate(t *testing.T) {
-	existing := baseConsumerCfg()
-	existing.FilterSubjects = []string{"c.d", "a.b"} // order differs from the desired config
-	js := &fakeJetStream{existing: existingConsumer(existing)}
-	c := newTestConsumer("a.b", "c.d")
-	if _, err := c.connectToConsumer(js); err != nil {
-		t.Fatalf("connectToConsumer() error = %v", err)
-	}
-	if len(js.created) != 0 || len(js.updated) != 0 {
-		t.Errorf("created/updated = %d/%d, want 0/0", len(js.created), len(js.updated))
-	}
-}
-
-func TestConnectToConsumerUpdatesChangedConsumer(t *testing.T) {
-	tests := []struct {
-		name         string
-		mutate       func(*jetstream.ConsumerConfig)
-		topics       []string
-		wantSubject  string
-		wantSubjects []string
-	}{
-		{
-			name:         "topic set changed",
-			mutate:       func(c *jetstream.ConsumerConfig) { c.FilterSubjects = []string{"a.b", "x.y"} },
-			topics:       []string{"c.d", "a.b"},
-			wantSubjects: []string{"c.d", "a.b"},
-		},
-		{
-			name:        "multiple topics narrowed to one",
-			mutate:      func(*jetstream.ConsumerConfig) {},
-			topics:      []string{"a.b"},
-			wantSubject: "a.b",
-		},
-		{
-			name:         "ack wait changed",
-			mutate:       func(c *jetstream.ConsumerConfig) { c.AckWait = time.Second },
-			topics:       []string{"a.b", "c.d"},
-			wantSubjects: []string{"a.b", "c.d"},
-		},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			existing := baseConsumerCfg()
-			tt.mutate(&existing)
-			js := &fakeJetStream{existing: existingConsumer(existing)}
-			c := newTestConsumer(tt.topics...)
-			if _, err := c.connectToConsumer(js); err != nil {
-				t.Fatalf("connectToConsumer() error = %v", err)
-			}
-			if len(js.created) != 0 || len(js.updated) != 1 {
-				t.Fatalf("created/updated = %d/%d, want 0/1", len(js.created), len(js.updated))
-			}
-			cfg := js.updated[0]
-			if cfg.FilterSubject != tt.wantSubject || !reflect.DeepEqual(cfg.FilterSubjects, tt.wantSubjects) {
-				t.Errorf("filters = %q/%q, want %q/%q", cfg.FilterSubject, cfg.FilterSubjects, tt.wantSubject, tt.wantSubjects)
-			}
-			if cfg.AckWait != 10*time.Second {
-				t.Errorf("AckWait = %v, want the configured 10s", cfg.AckWait)
-			}
-		})
-	}
-}
-
-func TestConnectToConsumerIncompatibleExisting(t *testing.T) {
-	existing := baseConsumerCfg()
-	existing.AckPolicy = jetstream.AckNonePolicy
-	js := &fakeJetStream{existing: existingConsumer(existing)}
-	c := newTestConsumer("a.b", "c.d")
-	if _, err := c.connectToConsumer(js); err == nil {
-		t.Fatal("expected an error for an incompatible existing consumer")
-	}
-	if len(js.created) != 0 || len(js.updated) != 0 {
-		t.Errorf("created/updated = %d/%d, want 0/0", len(js.created), len(js.updated))
-	}
-}
-
-func TestConnectToConsumerErrors(t *testing.T) {
-	boom := errors.New("boom")
-	tests := []struct {
-		name string
-		js   *fakeJetStream
-	}{
-		{name: "lookup fails", js: &fakeJetStream{lookupErr: boom}},
-		{name: "create fails", js: &fakeJetStream{lookupErr: jetstream.ErrConsumerNotFound, writeErr: boom}},
-		{
-			name: "info fails",
-			js: func() *fakeJetStream {
-				e := existingConsumer(baseConsumerCfg())
-				e.infoErr = boom
-				return &fakeJetStream{existing: e}
-			}(),
-		},
-		{
-			name: "update fails",
-			js: func() *fakeJetStream {
-				e := baseConsumerCfg()
-				e.AckWait = time.Second
-				return &fakeJetStream{existing: existingConsumer(e), writeErr: boom}
-			}(),
-		},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			c := newTestConsumer("a.b", "c.d")
-			got, err := c.connectToConsumer(tt.js)
-			if !errors.Is(err, boom) || got != nil {
-				t.Errorf("connectToConsumer() = (%v, %v), want (nil, boom)", got, err)
-			}
-		})
-	}
 }
 
 // statefulJetStream emulates a server holding durable consumers by name, so
@@ -736,20 +552,22 @@ func TestConnectToConsumersErrors(t *testing.T) {
 // and records how it was acknowledged.
 type fakeMsg struct {
 	jetstream.Msg
-	ts      time.Time
-	metaErr error
-	ackErr  error
-	nakErr  error
-	mu      sync.Mutex
-	acks    int
-	naks    int
+	ts        time.Time
+	delivered uint64
+	metaErr   error
+	ackErr    error
+	nakErr    error
+	mu        sync.Mutex
+	acks      int
+	naks      int
+	delay     time.Duration
 }
 
 func (m *fakeMsg) Metadata() (*jetstream.MsgMetadata, error) {
 	if m.metaErr != nil {
 		return nil, m.metaErr
 	}
-	return &jetstream.MsgMetadata{Timestamp: m.ts}, nil
+	return &jetstream.MsgMetadata{Timestamp: m.ts, NumDelivered: m.delivered}, nil
 }
 
 func (m *fakeMsg) Ack() error {
@@ -766,7 +584,18 @@ func (m *fakeMsg) Nak() error {
 	return m.nakErr
 }
 
-func (m *fakeMsg) NakWithDelay(time.Duration) error { return m.Nak() }
+func (m *fakeMsg) NakWithDelay(d time.Duration) error {
+	m.mu.Lock()
+	m.delay = d
+	m.mu.Unlock()
+	return m.Nak()
+}
+
+func (m *fakeMsg) lastDelay() time.Duration {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.delay
+}
 
 func (m *fakeMsg) counts() (acks, naks int) {
 	m.mu.Lock()
@@ -949,6 +778,42 @@ func TestResolveBatch(t *testing.T) {
 	// after waiting out the deadline on message 2.
 	if a, n := m3.counts(); a != 0 || n != 1 {
 		t.Errorf("message 3 acks/naks = %d/%d, want 0/1", a, n)
+	}
+}
+
+func TestNakDelay(t *testing.T) {
+	tests := []struct {
+		name string
+		msg  *fakeMsg
+		want time.Duration
+	}{
+		{name: "first delivery", msg: &fakeMsg{delivered: 1}, want: time.Second},
+		{name: "unknown delivery count", msg: &fakeMsg{delivered: 0}, want: time.Second},
+		{name: "metadata unavailable", msg: &fakeMsg{metaErr: errors.New("bad")}, want: time.Second},
+		{name: "second delivery", msg: &fakeMsg{delivered: 2}, want: 2 * time.Second},
+		{name: "third delivery", msg: &fakeMsg{delivered: 3}, want: 4 * time.Second},
+		{name: "fifth delivery", msg: &fakeMsg{delivered: 5}, want: 16 * time.Second},
+		{name: "capped", msg: &fakeMsg{delivered: 10}, want: nakDelayMax},
+		{name: "huge delivery count does not overflow", msg: &fakeMsg{delivered: 1 << 62}, want: nakDelayMax},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := nakDelay(tt.msg); got != tt.want {
+				t.Errorf("nakDelay() = %v, want %v", got, tt.want)
+			}
+		})
+	}
+}
+
+func TestResolveBatchNaksWithBackoff(t *testing.T) {
+	c := newProcessorConsumer(time.Second)
+	defer c.cancel()
+	m := &fakeMsg{ts: time.Now(), delivered: 4}
+	msg := Message{Msg: m, AckCh: make(chan error, 1)}
+	msg.AckCh <- errors.New("failed")
+	c.resolveBatch(ackBatch{topic: "topic", msgs: []Message{msg}, deadline: time.Now().Add(time.Second)})
+	if got, want := m.lastDelay(), 8*time.Second; got != want {
+		t.Errorf("nak delay = %v, want %v for the 4th delivery", got, want)
 	}
 }
 

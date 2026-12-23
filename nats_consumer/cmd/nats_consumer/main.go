@@ -52,7 +52,14 @@ func processMsg(ctx context.Context, topic nats_consumer.TopicDescr) {
 	glog.Infof("Started processing messages for topic: %s", topic.Name)
 	for {
 		select {
-		case msgs := <-topic.BatchChannel:
+		case msgs, ok := <-topic.BatchChannel:
+			if !ok {
+				// The consumer closes the channel when the topic stops, either
+				// on Stop or after an unrecoverable fetch error. Check the
+				// stats and logs to find out why.
+				glog.Warningf("Batch channel for topic %s is closed, stopping", topic.Name)
+				return
+			}
 			for _, msg := range msgs {
 				// Process each message here.
 				// For example, just log it.

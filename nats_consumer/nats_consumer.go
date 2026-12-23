@@ -433,51 +433,6 @@ func (c *consumer) connectToConsumers(js jetstream.JetStream) (map[string]jetstr
 	return consumers, nil
 }
 
-func (c *consumer) connectToConsumer(js jetstream.JetStream) (jetstream.Consumer, error) {
-	cfg := jetstream.ConsumerConfig{
-		Durable:       c.durable,
-		AckPolicy:     jetstream.AckExplicitPolicy,
-		DeliverPolicy: jetstream.DeliverAllPolicy,
-		AckWait:       c.ackWait,
-		MaxAckPending: c.maxAckPending,
-		MaxDeliver:    c.maxDeliver,
-	}
-	filters := c.GetTopicNames()
-	slices.Sort(filters)
-	consumerFilterCfg(&cfg, filters)
-	consumer, err := js.Consumer(c.ctx, c.stream, c.durable)
-	if err == nil {
-		// Need to check subscriptions and update if not matching the desired configuration
-		glog.Infof("Consumer already exists for stream %s and durable %s (created at %v)", consumer.CachedInfo().Stream, consumer.CachedInfo().Name, consumer.CachedInfo().Created)
-		info, err := consumer.Info(c.ctx)
-		if err != nil {
-			return nil, err
-		}
-		if eq, compat := compareConsumerCfg(cfg, info.Config); !compat {
-			return nil, fmt.Errorf("consumer configuration for stream %s and durable %s (filter: %q) is not compatible, AckPolicy or DeliverPolicy mismatch", consumer.CachedInfo().Stream, consumer.CachedInfo().Name, c.GetTopicNames())
-		} else if !eq {
-			consumerFilterCfg(&cfg, c.GetTopicNames())
-			consumer, err = js.UpdateConsumer(c.ctx, c.stream, cfg)
-			if err != nil {
-				return nil, fmt.Errorf("failed to update consumer for stream %s and durable %s (filters: %q): %w", c.stream, cfg.Durable, c.GetTopicNames(), err)
-			}
-			glog.Infof("Consumer configuration for stream %s and durable %s has been updated", consumer.CachedInfo().Stream, consumer.CachedInfo().Name)
-		} else {
-			glog.Infof("Consumer configuration for stream %s and durable %s is up-to-date", consumer.CachedInfo().Stream, consumer.CachedInfo().Name)
-		}
-	} else if errors.Is(err, jetstream.ErrConsumerNotFound) {
-		// Need to create the consumer if it does not exist
-		consumer, err = js.CreateConsumer(c.ctx, c.stream, cfg)
-		if err != nil {
-			return nil, err
-		}
-	} else {
-		return nil, err
-	}
-
-	return consumer, nil
-}
-
 func (c *consumer) GetTopics() []TopicDescr {
 	return c.topics
 }
@@ -532,12 +487,31 @@ func (c *consumer) resolveBatch(b ackBatch) {
 			}
 		default:
 			c.count(b.topic, ctrMessagesFailed)
-			if nerr := m.Msg.NakWithDelay(time.Second); nerr != nil { // see backoff note below
+			if nerr := m.Msg.NakWithDelay(nakDelay(m.Msg)); nerr != nil {
 				c.count(b.topic, ctrMessageNakErrors)
 				glog.Warningf("failed to nak a message for topic %s: %v", b.topic, nerr)
 			}
 		}
 	}
+}
+
+const (
+	nakDelayMin = time.Second
+	nakDelayMax = 30 * time.Second
+)
+
+// nakDelay returns how long the server should wait before redelivering a
+// message the application failed to process: it doubles with every delivery
+// attempt, from nakDelayMin up to nakDelayMax, so a poison message does not
+// burn through MaxDeliver in a tight loop.
+func nakDelay(m jetstream.Msg) time.Duration {
+	meta, err := m.Metadata()
+	if err != nil || meta == nil || meta.NumDelivered < 1 {
+		return nakDelayMin
+	}
+	// NumDelivered counts the delivery being resolved: 1s after the first,
+	// 2s after the second and so on. The shift is capped so it cannot overflow.
+	return min(nakDelayMin<<min(meta.NumDelivered-1, 5), nakDelayMax)
 }
 
 // waitResult prefers an already-buffered result over a fired deadline, so
